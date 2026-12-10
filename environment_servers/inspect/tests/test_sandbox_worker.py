@@ -148,6 +148,38 @@ async def test_session_failure_with_failed_release_records_uncertain_resource(tm
 
 
 @pytest.mark.asyncio
+async def test_cancelled_session_start_waits_for_owned_sandbox_release(tmp_path):
+    creating = asyncio.Event()
+    releasing = asyncio.Event()
+    released = asyncio.Event()
+
+    class BlockingPty(Pty):
+        async def create(self, **kwargs):
+            creating.set()
+            await asyncio.Event().wait()
+
+    class BlockingSandbox(Sandbox):
+        async def stop(self, *, timeout_s):
+            releasing.set()
+            await released.wait()
+            await super().stop(timeout_s=timeout_s)
+
+    sandbox = BlockingSandbox()
+    sandbox.pty = BlockingPty(sandbox)
+    candidate = launcher(tmp_path, sandbox)
+    starting = asyncio.create_task(candidate.start("w1", {}))
+    await creating.wait()
+    starting.cancel()
+    await asyncio.wait_for(releasing.wait(), timeout=1)
+    assert not starting.done()
+    released.set()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+    assert sandbox.events == ["start", "stop"]
+    assert candidate.uncertain_starts == []
+
+
+@pytest.mark.asyncio
 async def test_id_change_blocks_cross_owner_stop(tmp_path):
     sandbox = Sandbox()
     channel = await launcher(tmp_path, sandbox).start("w1", {})

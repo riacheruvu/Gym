@@ -199,6 +199,22 @@ class SandboxWorkerLauncher:
         self.max_artifact_bytes = max_artifact_bytes
         self.uncertain_starts: list[str] = []
 
+    async def _release_after_failed_start(self, sandbox: Any, worker_id: str, identity: str | None) -> None:
+        if not identity or sandbox.sandbox_id != identity:
+            self.uncertain_starts.append(worker_id)
+            return
+        release = asyncio.create_task(sandbox.stop(timeout_s=30))
+        try:
+            await asyncio.shield(release)
+        except asyncio.CancelledError:
+            # A cancelled start must still wait for the resource it created to be released.
+            try:
+                await asyncio.shield(release)
+            except BaseException:
+                self.uncertain_starts.append(worker_id)
+        except BaseException:
+            self.uncertain_starts.append(worker_id)
+
     async def start(self, worker_id: str, environment: Mapping[str, str]) -> SandboxWorkerChannel:
         if not worker_id or Path(worker_id).name != worker_id or worker_id in (".", ".."):
             raise WorkerFailed("Invalid sandbox worker id")
@@ -222,14 +238,7 @@ class SandboxWorkerLauncher:
             await sandbox.start()
         except BaseException:
             # A create transport failure may have made a resource whose id is unknown.
-            identity = sandbox.sandbox_id
-            if identity:
-                try:
-                    await asyncio.shield(sandbox.stop(timeout_s=30))
-                except BaseException:
-                    self.uncertain_starts.append(worker_id)
-            else:
-                self.uncertain_starts.append(worker_id)
+            await self._release_after_failed_start(sandbox, worker_id, sandbox.sandbox_id)
             raise
         identity = sandbox.sandbox_id
         if not identity:
@@ -238,13 +247,7 @@ class SandboxWorkerLauncher:
         try:
             session = await sandbox.pty.create(command=self.command, env=dict(environment), pty=False)
         except BaseException:
-            if sandbox.sandbox_id == identity:
-                try:
-                    await asyncio.shield(sandbox.stop(timeout_s=30))
-                except BaseException:
-                    self.uncertain_starts.append(worker_id)
-            else:
-                self.uncertain_starts.append(worker_id)
+            await self._release_after_failed_start(sandbox, worker_id, identity)
             raise
         return SandboxWorkerChannel(
             sandbox, session, identity, self.evidence_dir / worker_id, self.artifacts, self.max_artifact_bytes
