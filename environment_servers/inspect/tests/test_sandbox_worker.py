@@ -256,6 +256,84 @@ async def test_artifact_byte_cap_removes_partial_file_and_still_releases(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_inspect_eval_logs_are_copied_before_sandbox_release(tmp_path):
+    class LogPty(Pty):
+        async def create(self, **kwargs):
+            command = kwargs["command"]
+            if command.startswith("find "):
+                self.sandbox.events.append("list_logs")
+                return Session([b"/remote/logs/one.eval\x00/remote/logs/two.eval\x00"])
+            if command.startswith("cat < "):
+                self.sandbox.events.append("copy_log")
+                return Session([b"native log"])
+            return await super().create(**kwargs)
+
+    sandbox = Sandbox()
+    sandbox.pty = LogPty(sandbox)
+    candidate = SandboxWorkerLauncher(
+        lambda _: sandbox,
+        "python -m inspect_worker serve",
+        evidence_dir=tmp_path,
+        inspect_log_dir="/remote/logs",
+        max_artifact_bytes=20,
+    )
+    channel = await candidate.start("w1", {})
+    await channel.stop()
+    assert sandbox.events == ["start", "list_logs", "copy_log", "copy_log", "stop"]
+    assert sorted(path.name for path in (tmp_path / "w1" / "inspect_logs").glob("*.eval")) == [
+        "one.eval",
+        "two.eval",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_inspect_log_capture_rejects_outside_path_and_releases_sandbox(tmp_path):
+    class BadListingPty(Pty):
+        async def create(self, **kwargs):
+            if kwargs["command"].startswith("find "):
+                return Session([b"/remote/other/one.eval\x00"])
+            return await super().create(**kwargs)
+
+    sandbox = Sandbox()
+    sandbox.pty = BadListingPty(sandbox)
+    candidate = SandboxWorkerLauncher(
+        lambda _: sandbox, "python -m inspect_worker serve", evidence_dir=tmp_path, inspect_log_dir="/remote/logs"
+    )
+    channel = await candidate.start("w1", {})
+    with pytest.raises(WorkerFailed, match="outside its directory"):
+        await channel.stop()
+    assert sandbox.events == ["start", "stop"]
+
+
+@pytest.mark.asyncio
+async def test_inspect_log_capture_has_one_total_byte_cap(tmp_path):
+    class LimitedLogPty(Pty):
+        async def create(self, **kwargs):
+            command = kwargs["command"]
+            if command.startswith("find "):
+                return Session([b"/remote/logs/one.eval\x00/remote/logs/two.eval\x00"])
+            if command.startswith("cat < "):
+                return Session([b"ninebytes"])
+            return await super().create(**kwargs)
+
+    sandbox = Sandbox()
+    sandbox.pty = LimitedLogPty(sandbox)
+    candidate = SandboxWorkerLauncher(
+        lambda _: sandbox,
+        "python -m inspect_worker serve",
+        evidence_dir=tmp_path,
+        inspect_log_dir="/remote/logs",
+        max_artifact_bytes=12,
+    )
+    channel = await candidate.start("w1", {})
+    with pytest.raises(WorkerFailed, match="exceeds 3 bytes"):
+        await channel.stop()
+    assert (tmp_path / "w1" / "inspect_logs" / "one.eval").read_bytes() == b"ninebytes"
+    assert not (tmp_path / "w1" / "inspect_logs" / "two.eval").exists()
+    assert sandbox.events[-1] == "stop"
+
+
+@pytest.mark.asyncio
 async def test_launcher_uses_actual_async_sandbox_and_pty_contract(tmp_path):
     class PtyProvider(FakeSandboxProvider):
         def __init__(self):

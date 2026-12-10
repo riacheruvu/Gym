@@ -30,6 +30,7 @@ class SandboxWorkerChannel:
         identity: str,
         evidence_dir: Path,
         artifacts: Mapping[str, str],
+        inspect_log_dir: str | None,
         max_artifact_bytes: int,
     ) -> None:
         self.sandbox = sandbox
@@ -37,6 +38,7 @@ class SandboxWorkerChannel:
         self.identity = identity
         self.evidence_dir = evidence_dir
         self.artifacts = dict(artifacts)
+        self.inspect_log_dir = inspect_log_dir
         self.max_artifact_bytes = max_artifact_bytes
         self._stdout = bytearray()
         self._stderr = deque(maxlen=32)
@@ -92,8 +94,47 @@ class SandboxWorkerChannel:
             except Exception as error:
                 target.unlink(missing_ok=True)
                 self.evidence_errors.append(f"{name}: {type(error).__name__}: {error}")
+        if self.inspect_log_dir is not None:
+            try:
+                async with asyncio.timeout(30):
+                    await self._capture_inspect_logs(self.inspect_log_dir)
+            except Exception as error:
+                self.evidence_errors.append(f"inspect logs: {type(error).__name__}: {error}")
 
-    async def _download_capped(self, remote: str, target: Path) -> None:
+    async def _capture_inspect_logs(self, remote_dir: str) -> None:
+        """Copy only regular .eval files from one configured directory before sandbox release."""
+        if not remote_dir.startswith("/") or "\x00" in remote_dir:
+            raise ValueError("Inspect log directory must be an absolute path")
+        command = f"find {shlex.quote(remote_dir)} -maxdepth 1 -type f -name '*.eval' -print0"
+        listing = await self.sandbox.pty.create(command=command, pty=False)
+        paths = bytearray()
+        try:
+            while chunk := await listing.read():
+                paths.extend(chunk)
+                if len(paths) > 1024 * 1024:
+                    raise ValueError("Inspect log listing exceeds 1 MiB")
+            if await listing.wait_exit(timeout_s=10) != 0:
+                raise WorkerFailed("Inspect log listing exited unsuccessfully")
+        finally:
+            await listing.close()
+        names = [item.decode("utf-8") for item in paths.split(b"\x00") if item]
+        if len(names) > 1000:
+            raise ValueError("Inspect log listing exceeds 1000 files")
+        target_dir = self.evidence_dir / "inspect_logs"
+        target_dir.mkdir(exist_ok=True)
+        remaining = self.max_artifact_bytes
+        for remote in names:
+            name = remote.rsplit("/", 1)[-1]
+            if remote != f"{remote_dir.rstrip('/')}/{name}" or not name.endswith(".eval"):
+                raise ValueError("Inspect log listing contained a path outside its directory")
+            target = target_dir / name
+            try:
+                remaining -= await self._download_capped(remote, target, max_bytes=remaining)
+            except Exception:
+                target.unlink(missing_ok=True)
+                raise
+
+    async def _download_capped(self, remote: str, target: Path, *, max_bytes: int | None = None) -> int:
         """Read a file through the pinned pipe-mode session API with a hard local byte cap."""
         if not remote.startswith("/") or "\x00" in remote:
             raise ValueError("artifact source must be an absolute path")
@@ -103,11 +144,13 @@ class SandboxWorkerChannel:
             with target.open("wb") as output:
                 while chunk := await stream.read():
                     count += len(chunk)
-                    if count > self.max_artifact_bytes:
-                        raise ValueError(f"artifact exceeds {self.max_artifact_bytes} bytes")
+                    limit = self.max_artifact_bytes if max_bytes is None else max_bytes
+                    if count > limit:
+                        raise ValueError(f"artifact exceeds {limit} bytes")
                     output.write(chunk)
             if await stream.wait_exit(timeout_s=10) != 0:
                 raise WorkerFailed("artifact stream exited unsuccessfully")
+            return count
         finally:
             await stream.close()
 
@@ -190,12 +233,14 @@ class SandboxWorkerLauncher:
         *,
         evidence_dir: Path,
         artifacts: Mapping[str, str] | None = None,
+        inspect_log_dir: str | None = None,
         max_artifact_bytes: int = 64 * 1024 * 1024,
     ) -> None:
         self.factory = factory
         self.command = command
         self.evidence_dir = evidence_dir
         self.artifacts = dict(artifacts or {})
+        self.inspect_log_dir = inspect_log_dir
         self.max_artifact_bytes = max_artifact_bytes
         self.uncertain_starts: list[str] = []
 
@@ -250,5 +295,11 @@ class SandboxWorkerLauncher:
             await self._release_after_failed_start(sandbox, worker_id, identity)
             raise
         return SandboxWorkerChannel(
-            sandbox, session, identity, self.evidence_dir / worker_id, self.artifacts, self.max_artifact_bytes
+            sandbox,
+            session,
+            identity,
+            self.evidence_dir / worker_id,
+            self.artifacts,
+            self.inspect_log_dir,
+            self.max_artifact_bytes,
         )
