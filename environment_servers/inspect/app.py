@@ -17,6 +17,7 @@ sample; with none or several running it is forwarded under no episode, with a no
 import asyncio
 import copy
 import hashlib
+import ipaddress
 import json
 import logging
 import math
@@ -29,6 +30,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from fastapi import Body, FastAPI, HTTPException, Request, Response
 from pydantic import (
@@ -39,6 +41,7 @@ from pydantic import (
     PositiveFloat,
     PositiveInt,
     SerializerFunctionWrapHandler,
+    field_validator,
     model_serializer,
 )
 
@@ -189,6 +192,9 @@ class InspectEnvironmentServerConfig(BaseEnvironmentServerConfig):
     model_roles: dict[str, ModelServerRef] = Field(default_factory=dict)
     # Where the worker runs. Only "host" is available: the eval's code runs on this machine.
     worker_location: Literal["sandbox", "host"] = "sandbox"
+    # Origin of this server's model relay as seen from a sandbox worker.
+    # Set by the deployment; the host worker continues to use the server's bind address.
+    sandbox_relay_origin: str | None = None
     # On the host, a package or file outside the curated suite runs only with this set.
     trust_unreviewed_packages: bool = False
     # The Python of an environment that holds inspect_ai and the eval's package. Unset, Gym builds one on first
@@ -234,6 +240,38 @@ class InspectEnvironmentServerConfig(BaseEnvironmentServerConfig):
     artifacts_dir: Path | None = None
     default_episode_timeout_seconds: PositiveFloat = 21600
     cleanup_timeout_seconds: PositiveFloat = 60
+
+    @field_validator("sandbox_relay_origin")
+    @classmethod
+    def _valid_sandbox_relay_origin(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parsed = urlsplit(value)
+        host = parsed.hostname
+        if (
+            parsed.scheme not in ("http", "https")
+            or not host
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.path not in ("", "/")
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("sandbox_relay_origin must be an HTTP(S) origin without credentials or a path")
+        try:
+            parsed.port
+        except ValueError as error:
+            raise ValueError("sandbox_relay_origin has an invalid port") from error
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            if address.is_loopback or address.is_unspecified:
+                raise ValueError("sandbox_relay_origin must be reachable outside the sandbox")
+        if host == "localhost":
+            raise ValueError("sandbox_relay_origin must be reachable outside the sandbox")
+        return value.rstrip("/")
 
 
 @dataclass
@@ -465,6 +503,11 @@ class InspectEnvironmentServer(BaseEnvironmentServer[InspectEpisodeRequest, Insp
     # -- workers -------------------------------------------------------------------------------------------------
 
     def _relay_url(self, worker_id: str, slot: str) -> str:
+        if self.config.worker_location == "sandbox":
+            origin = self.config.sandbox_relay_origin
+            if origin is None:
+                raise WorkerEnvError("Sandbox worker needs sandbox_relay_origin to reach the model relay")
+            return f"{origin}/model/{worker_id}/{slot}/v1"
         host = "127.0.0.1" if self.config.host in ("0.0.0.0", "::", "") else self.config.host
         return f"http://{host}:{self.config.port}/model/{worker_id}/{slot}/v1"
 

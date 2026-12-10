@@ -10,10 +10,12 @@ import yaml
 from pydantic import ValidationError
 
 from environment_servers.inspect.app import (
+    InspectEnvironmentServer,
     InspectEnvironmentServerConfig,
     InspectEpisodeRequest,
     InspectTaskInput,
 )
+from nemo_gym.data.tasks.inspect import WorkerEnvError
 from nemo_gym.server_runtime import BaseEnvironmentServerConfig
 
 
@@ -27,6 +29,7 @@ OWN_FIELDS = {
     "judge_model_server",
     "model_roles",
     "worker_location",
+    "sandbox_relay_origin",
     "trust_unreviewed_packages",
     "worker_python",
     "worker_packages",
@@ -73,6 +76,50 @@ def test_batched_mode_is_capped_at_64_samples_per_worker():
     assert InspectEnvironmentServerConfig(**BASE, **MODEL, samples_per_worker=64).samples_per_worker == 64
     with pytest.raises(ValidationError):
         InspectEnvironmentServerConfig(**BASE, **MODEL, samples_per_worker=65)
+
+
+def test_sandbox_model_relay_uses_an_explicit_reachable_origin_for_all_roles():
+    config = InspectEnvironmentServerConfig(
+        **BASE,
+        **MODEL,
+        worker_location="sandbox",
+        sandbox_relay_origin="https://relay.example:8443/",
+        model_roles={"grader": {"type": "responses_api_models", "name": "judge_model"}},
+    )
+    server = InspectEnvironmentServer.model_construct(config=config)
+    environment = server.worker_model_environment("worker-1")
+    assert environment["GYM_BASE_URL"] == "https://relay.example:8443/model/worker-1/policy/v1"
+    assert environment["OPENAI_BASE_URL"] == "https://relay.example:8443/model/worker-1/judge/v1"
+    assert environment["GYMROLE0_BASE_URL"] == "https://relay.example:8443/model/worker-1/role-grader/v1"
+
+
+def test_sandbox_model_relay_requires_an_origin_before_a_worker_starts():
+    config = InspectEnvironmentServerConfig(**BASE, **MODEL, worker_location="sandbox")
+    server = InspectEnvironmentServer.model_construct(config=config)
+    with pytest.raises(WorkerEnvError, match="sandbox_relay_origin"):
+        server.worker_model_environment("worker-1")
+
+
+def test_host_worker_keeps_its_loopback_relay_when_server_binds_all_interfaces():
+    config = InspectEnvironmentServerConfig(**{**BASE, "host": "0.0.0.0"}, **MODEL, worker_location="host")
+    server = InspectEnvironmentServer.model_construct(config=config)
+    assert server.worker_model_environment("worker-1")["GYM_BASE_URL"] == "http://127.0.0.1:1/model/worker-1/policy/v1"
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "http://127.0.0.1:8000",
+        "http://localhost:8000",
+        "http://[::1]:8000",
+        "http://0.0.0.0:8000",
+        "https://user:pass@relay.example",
+        "https://relay.example/path",
+    ],
+)
+def test_sandbox_model_relay_rejects_unreachable_or_embedded_secret_origins(origin):
+    with pytest.raises(ValidationError, match="sandbox_relay_origin"):
+        InspectEnvironmentServerConfig(**BASE, **MODEL, sandbox_relay_origin=origin)
 
 
 def test_a_row_holds_the_task_its_arguments_the_sample_id_its_hash_and_the_load_seed_and_nothing_else():
